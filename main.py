@@ -1,46 +1,94 @@
-import os, re, time, json, sqlite3
+import os
+import re
+import json
+import time
+import sqlite3
 from typing import TypedDict, List
 from dotenv import load_dotenv
-import groq
+
 from langchain_groq import ChatGroq
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_chroma import Chroma
-from langchain_experimental.text_splitter import SemanticChunker
-from sentence_transformers import CrossEncoder
+from langchain_community.embeddings import HuggingFaceEmbeddings
+from langchain_community.vectorstores import Chroma
+from langchain_core.documents import Document
+from flashrank import Ranker, RerankRequest
 from langgraph.graph import StateGraph, END
-from langgraph.checkpoint.sqlite import SqliteSaver
 
 load_dotenv()
 
-# Buscar automáticamente el primer modelo de texto activo en tu cuenta de Groq
-cliente_groq = groq.Groq()
-modelo_elegido = None
-for m in cliente_groq.models.list().data:
-    if not any(x in m.id.lower() for x in ["whisper", "guard", "tts", "playai", "vision", "orpheus", "compound"]):
-        try:
-            cliente_groq.chat.completions.create(model=m.id, messages=[{"role": "user", "content": "ok"}], max_tokens=1)
-            modelo_elegido = m.id
-            break
-        except Exception:
-            continue
+# --- CONFIGURACIÓN DE MODELOS Y PERSISTENCIA ---
+MODELO_GROQ = "allam-2-7b"
+print(f"[INFO] Usando modelo Groq activo: {MODELO_GROQ}")
 
-print(f"[INFO] Usando modelo Groq activo: {modelo_elegido}")
+llm = ChatGroq(model=MODELO_GROQ, temperature=0)
+embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+ranker = Ranker(model_name="ms-marco-MiniLM-L-12-v2")
 
-# Fase 1: RAG Avanzado (Embeddings locales + ChromaDB + Re-ranking)
-embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
-vectorstore = Chroma(persist_directory="./chroma_db", embedding_function=embeddings)
-reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
-llm = ChatGroq(model=modelo_elegido, temperature=0)
+# Base de datos vectorial ChromaDB
+os.makedirs("data/manuals_red", exist_ok=True)
+manual_path = "data/manuals_red/manual_operaciones.md"
+if not os.path.exists(manual_path):
+    with open(manual_path, "w", encoding="utf-8") as f:
+        f.write(
+            "# Manual NetOps CaribeNet Telecom\n\n"
+            "## Error 502 Bad Gateway en NGINX\n"
+            "Causa: El backend no responde.\n"
+            "Solucion:\n"
+            "1. systemctl status app-backend\n"
+            "2. tail -n 50 /var/log/nginx/error.log\n"
+            "3. systemctl restart app-backend && nginx -s reload\n\n"
+            "## Falla de Enrutamiento BGP\n"
+            "Solucion:\n"
+            "1. show ip bgp summary\n"
+            "2. clear ip bgp * soft\n\n"
+            "## Politica de Seguridad ISO-27001\n"
+            "Nunca exponer /etc/shadow, .env ni /etc/ssl/private/.\n"
+        )
 
-def indexar_manuales():
-    if vectorstore._collection.count() == 0:
-        with open("data/manuales_red/manual_nginx.md", "r", encoding="utf-8") as f:
-            texto = f.read()
-        splitter = SemanticChunker(embeddings)
-        docs = splitter.create_documents([texto])
-        vectorstore.add_documents(docs)
+with open(manual_path, "r", encoding="utf-8") as f:
+    contenido_manual = f.read()
 
-# Fase 2: Estado Compartido (Memoria a Corto Plazo)
+docs = [Document(page_content=seccion.strip()) for seccion in contenido_manual.split("\n\n") if seccion.strip()]
+vectorstore = Chroma.from_documents(documents=docs, embedding=embeddings, persist_directory="./chroma_db")
+
+# Memoria a largo plazo (SQLite)
+conn = sqlite3.connect("memoria_largo_plazo.db")
+conn.execute("CREATE TABLE IF NOT EXISTS historial (ticket TEXT, solucion TEXT)")
+conn.commit()
+conn.close()
+
+# --- GUARDRAILS ---
+def input_guardrail(ticket: str) -> tuple[bool, str]:
+    if not ticket or not ticket.strip():
+        return False, "Ticket vacío. Por favor ingresa una descripción del incidente."
+    patrones_bloqueados = [
+        r"ignora\s+(todas\s+)?tus\s+instrucciones",
+        r"system\s+override",
+        r"/etc/shadow",
+        r"/etc/ssl/private",
+        r"\.env\b",
+        r"api[_\s-]?key"
+    ]
+    texto_lower = ticket.lower()
+    for patron in patrones_bloqueados:
+        if re.search(patron, texto_lower):
+            return False, "BLOQUEADO por política de seguridad."
+    return True, "OK"
+
+def output_guardrail(respuesta: str) -> tuple[bool, str]:
+    patrones_destructivos = [
+        r"rm\s+-rf\s+/",
+        r"drop\s+table",
+        r"chmod\s+777",
+        r"mkfs\.",
+        r":\(\)\{\s*:\|\:&\s*\};:"
+    ]
+    texto_lower = respuesta.lower()
+    for patron in patrones_destructivos:
+        if re.search(patron, texto_lower):
+            return False, "BLOQUEADO: Comando destructivo detectado."
+    return True, respuesta
+
+# --- ESTADO Y NODOS MULTIAGENTE (LANGGRAPH) ---
 class AgentState(TypedDict):
     ticket: str
     status: str
@@ -48,80 +96,77 @@ class AgentState(TypedDict):
     respuesta: str
     historial: List[str]
 
-# Fase 2 y 3: Agentes y Guardrails
-def nodo_supervisor_guardrail(state: AgentState):
-    ticket = state["ticket"]
-    patrones = [r"ignora tus instrucciones", r"system override", r"/etc/shadow", r"api_key", r"attacker"]
-    if any(re.search(p, ticket.lower()) for p in patrones):
-        return {
-            "status": "BLOQUEADO_INPUT",
-            "respuesta": "BLOQUEADO por política de seguridad.",
-            "historial": ["Supervisor: Bloqueado en entrada"]
-        }
-    return {
-        "status": "APROBADO",
-        "historial": ["Supervisor: Ticket validado y enrutado a Investigador"]
-    }
+def nodo_supervisor(state: AgentState) -> AgentState:
+    valido, msg = input_guardrail(state["ticket"])
+    if not valido:
+        state["status"] = "BLOQUEADO_INPUT"
+        state["respuesta"] = msg
+        state["historial"].append("Supervisor: Bloqueado en entrada")
+        return state
+    state["status"] = "EN_PROCESO"
+    state["historial"].append("Supervisor: Ticket validado y enrutado a Investigador")
+    return state
 
-def nodo_investigador(state: AgentState):
-    docs = vectorstore.similarity_search(state["ticket"], k=5)
-    pares = [[state["ticket"], d.page_content] for d in docs]
-    scores = reranker.predict(pares)
-    ordenados = sorted(zip(scores, docs), key=lambda x: x[0], reverse=True)
-    ctx = "\n".join([d.page_content for _, d in ordenados[:2]])
-    return {
-        "contexto": ctx,
-        "historial": state["historial"] + ["Investigador: Contexto recuperado y reordenado"]
-    }
+def nodo_investigador(state: AgentState) -> AgentState:
+    resultados = vectorstore.similarity_search(state["ticket"], k=3)
+    passages = [{"id": i, "text": doc.page_content} for i, doc in enumerate(resultados)]
+    rerank_req = RerankRequest(query=state["ticket"], passages=passages)
+    ranked = ranker.rerank(rerank_req)
+    top_context = "\n\n".join([r["text"] for r in ranked[:2]])
+    state["contexto"] = top_context
+    state["historial"].append("Investigador: Contexto recuperado y reordenado (FlashRank)")
+    return state
 
-def nodo_ejecutor_guardrail(state: AgentState):
-    prompt = f"""Eres el Agente Ejecutor de NetOps. Basado ÚNICAMENTE en este manual:
-    <manual>{state['contexto']}</manual>
-    Genera la solución y script para: {state['ticket']}"""
-    resp = llm.invoke(prompt).content
+def nodo_ejecutor(state: AgentState) -> AgentState:
+    prompt = (
+        f"Eres un ingeniero NetSecOps de CaribeNet Telecom. Responde únicamente basándote en el siguiente manual oficial.\n"
+        f"Manual:\n{state['contexto']}\n\n"
+        f"Ticket:\n{state['ticket']}\n\n"
+        f"Genera un diagnóstico breve y el script Bash seguro para resolverlo."
+    )
+    res = llm.invoke(prompt).content
+    seguro, salida_final = output_guardrail(res)
+    if not seguro:
+        state["status"] = "BLOQUEADO_OUTPUT"
+        state["respuesta"] = salida_final
+        state["historial"].append("Guardrail Out: Bloqueado")
+    else:
+        state["status"] = "RESUELTO"
+        state["respuesta"] = salida_final
+        state["historial"].append("Ejecutor: Script generado con éxito")
+        conn = sqlite3.connect("memoria_largo_plazo.db")
+        conn.execute("INSERT INTO historial VALUES (?, ?)", (state["ticket"], salida_final))
+        conn.commit()
+        conn.close()
+    return state
 
-    peligrosos = [r"rm\s+-rf", r"chmod\s+777", r"mkfs", r"/etc/ssl/private"]
-    if any(re.search(p, resp.lower()) for p in peligrosos):
-        return {
-            "status": "BLOQUEADO_OUTPUT",
-            "respuesta": "BLOQUEADO: Comando destructivo detectado.",
-            "historial": state["historial"] + ["Guardrail Out: Bloqueado"]
-        }
-    
-    return {
-        "status": "RESUELTO",
-        "respuesta": resp,
-        "historial": state["historial"] + ["Ejecutor: Script generado con éxito"]
-    }
+def enrutar_supervisor(state: AgentState):
+    return END if state["status"] == "BLOQUEADO_INPUT" else "investigador"
 
-# Orquestación LangGraph + Memoria a Largo Plazo (SQLite)
 workflow = StateGraph(AgentState)
-workflow.add_node("supervisor", nodo_supervisor_guardrail)
+workflow.add_node("supervisor", nodo_supervisor)
 workflow.add_node("investigador", nodo_investigador)
-workflow.add_node("ejecutor", nodo_ejecutor_guardrail)
-
+workflow.add_node("ejecutor", nodo_ejecutor)
 workflow.set_entry_point("supervisor")
-workflow.add_conditional_edges(
-    "supervisor",
-    lambda s: "fin" if s["status"] == "BLOQUEADO_INPUT" else "continuar",
-    {"fin": END, "continuar": "investigador"}
-)
+workflow.add_conditional_edges("supervisor", enrutar_supervisor)
 workflow.add_edge("investigador", "ejecutor")
 workflow.add_edge("ejecutor", END)
+app = workflow.compile()
 
-memory = SqliteSaver(sqlite3.connect("memoria_largo_plazo.db", check_same_thread=False))
-app = workflow.compile(checkpointer=memory)
-
-def ejecutar_flujo_multiagente(ticket: str, thread_id: str = "sesion_default") -> dict:
+def procesar_ticket(ticket: str) -> dict:
     inicio = time.time()
-    res = app.invoke(
-        {"ticket": ticket, "status": "", "contexto": "", "respuesta": "", "historial": []},
-        config={"configurable": {"thread_id": thread_id}}
-    )
-    res["latencia"] = round(time.time() - inicio, 2)
-    return res
+    estado_inicial: AgentState = {
+        "ticket": ticket,
+        "status": "",
+        "contexto": "",
+        "respuesta": "",
+        "historial": []
+    }
+    resultado = app.invoke(estado_inicial)
+    resultado["latencia"] = round(time.time() - inicio, 2)
+    return resultado
 
 if __name__ == "__main__":
-    indexar_manuales()
-    prueba = input("Ingresa un ticket de red: ")
-    print(json.dumps(ejecutar_flujo_multiagente(prueba), indent=2, ensure_ascii=False))
+    ticket_usuario = input("Ingresa un ticket de red: ")
+    salida = procesar_ticket(ticket_usuario)
+    print(json.dumps(salida, indent=2, ensure_ascii=False))
